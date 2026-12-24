@@ -1,0 +1,96 @@
+name: Build iOS IPA (unsigned)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "src/**"
+      - "src-tauri/**"
+      - "package.json"
+      - "package-lock.json"
+      - ".github/workflows/ios.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-ios:
+    name: Build WuwaID Mobile IPA
+    runs-on: macos-15
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          xcodebuild -version
+          xcode-select -p
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Set up Rust for iOS
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Install JavaScript dependencies
+        run: npm ci
+
+      - name: Check frontend
+        run: npm run check
+
+      - name: Initialize Tauri iOS project
+        run: npm run tauri ios init -- --ci
+
+      - name: Build iOS app (unsigned)
+        run: npm run tauri ios build -- --no-sign
+
+      - name: Package unsigned IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APP_PATH="$(find src-tauri/gen/apple/build -type d -name '*.app' -print -quit)"
+          if [[ -z "$APP_PATH" ]]; then
+            echo "::error::Tauri did not produce an .app bundle."
+            echo "Build output:"
+            find src-tauri/gen/apple -maxdepth 6 -print || true
+            exit 1
+          fi
+
+          # Reject simulator bundles: this workflow packages an iPhone/iPad build.
+          PLIST="$APP_PATH/Info.plist"
+          if [[ ! -f "$PLIST" ]]; then
+            echo "::error::Info.plist not found in $APP_PATH"
+            exit 1
+          fi
+
+          PLATFORM=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleSupportedPlatforms:0' "$PLIST" 2>/dev/null || true)
+          if [[ "$PLATFORM" != "iPhoneOS" ]]; then
+            echo "::error::Expected an iPhoneOS app, got platform '$PLATFORM'."
+            exit 1
+          fi
+
+          rm -rf Payload WuwaID-unsigned.ipa
+          mkdir -p Payload
+          ditto "$APP_PATH" "Payload/$(basename "$APP_PATH")"
+          /usr/bin/zip -qry WuwaID-unsigned.ipa Payload
+
+          echo "Packaged: $APP_PATH"
+          ls -lh WuwaID-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WuwaIDMobile-iOS-unsigned
+          path: WuwaID-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
